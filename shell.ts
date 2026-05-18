@@ -7,7 +7,6 @@ const WIDTH = 46;
 const INNER = WIDTH - 2;
 const PREVIEW_LINES = 3;
 const INTERACT_LINES = 5;
-const MAX_OUTPUT_LINES = 80;
 
 const RESET = "\x1b[0m";
 const DIM = "\x1b[2m";
@@ -18,7 +17,14 @@ const YELLOW = "\x1b[33m";
 const GREEN = "\x1b[32m";
 const RED = "\x1b[31m";
 
-type Mode = "picker" | "rename-workspace" | "add-command" | "workspace";
+type Mode =
+  | "picker"
+  | "rename-workspace"
+  | "add-command"
+  | "run-command"
+  | "edit-run-command"
+  | "task-screen"
+  | "workspace";
 type WorkspaceFocus = "history" | "interact";
 type ProcessStatus = "running" | "finished" | "exited";
 
@@ -61,6 +67,11 @@ let selectedProcessIndex = 0;
 let workspaceFocus: WorkspaceFocus = "history";
 let interactingProcessId: string | undefined;
 let addCommandIndex = 0;
+let addCommandQuery = "";
+let runCommandBuffer = "";
+let editRunSourceProcessId: string | undefined;
+let taskScreenProcessId: string | undefined;
+let taskScreenScrollOffset = 0;
 let renameBuffer = "";
 let exiting = false;
 
@@ -85,10 +96,25 @@ function createWorkspace(): Workspace {
   return ws;
 }
 
+function visibleLength(s: string) {
+  return s.replace(/\x1b\[[0-9;]*m/g, "").length;
+}
+
 function pad(line: string, width = WIDTH) {
-  const visible = line.replace(/\x1b\[[0-9;]*m/g, "");
-  const padLen = Math.max(0, width - visible.length);
+  const padLen = Math.max(0, width - visibleLength(line));
   return line + " ".repeat(padLen);
+}
+
+function termWidth() {
+  return process.stdout.columns ?? 80;
+}
+
+function isReadableStream(value: unknown): value is NodeJS.ReadableStream {
+  return !!value && typeof (value as NodeJS.ReadableStream).on === "function";
+}
+
+function isWritableStream(value: unknown): value is NodeJS.WritableStream {
+  return !!value && typeof (value as NodeJS.WritableStream).write === "function";
 }
 
 function row(content: string) {
@@ -103,6 +129,37 @@ function boxTop(title: string) {
 
 function boxBottom() {
   console.log(`╰${"─".repeat(WIDTH + 2)}╯`);
+}
+
+function modalTop(title: string, innerWidth: number) {
+  const label = `─ ${title} `;
+  const dashes = "─".repeat(Math.max(0, innerWidth + 2 - label.length));
+  return `╭${label}${dashes}╮`;
+}
+
+function modalRow(content: string, innerWidth: number) {
+  return `│ ${pad(content, innerWidth)} │`;
+}
+
+function modalBottom(innerWidth: number) {
+  return `╰${"─".repeat(innerWidth + 2)}╯`;
+}
+
+function drawOverlay(lines: string[]) {
+  const cols = termWidth();
+  const rows = process.stdout.rows ?? 24;
+  const overlayWidth = Math.max(1, ...lines.map((line) => visibleLength(line)));
+  const startCol = Math.max(1, Math.floor((cols - overlayWidth) / 2) + 1);
+  // Keep modals in the top half instead of vertically centered.
+  const topHalfRows = Math.max(1, Math.floor(rows / 2));
+  const startRow = Math.max(
+    2,
+    Math.floor((topHalfRows - lines.length) / 2) + 2
+  );
+
+  for (let i = 0; i < lines.length; i++) {
+    process.stdout.write(`\x1b[${startRow + i};${startCol}H${lines[i]}`);
+  }
 }
 
 function footer(hints: string) {
@@ -124,6 +181,27 @@ function interactingProcess(ws: Workspace) {
   return ws.processes.find((p) => p.id === interactingProcessId);
 }
 
+function taskScreenProcess(ws: Workspace) {
+  return ws.processes.find((p) => p.id === taskScreenProcessId);
+}
+
+function selectedHistoryProcess(ws: Workspace) {
+  const rows = processRows(ws);
+  const rowId = rows[selectedProcessIndex];
+  if (!rowId || rowId === ADD_PROCESS_ROW) return undefined;
+  return ws.processes.find((p) => p.id === rowId);
+}
+
+function commandLineForProcess(run: ProcessRun) {
+  if (isShellProcess(run)) {
+    return run.commandId.slice("shell: ".length);
+  }
+
+  const cmd = commandById(run.commandId);
+  if (cmd) return `bun run ${cmd.script}`;
+  return run.commandId;
+}
+
 function pickerRows() {
   return [...workspaces.map((w) => w.id), NEW_WORKSPACE_ROW];
 }
@@ -132,13 +210,65 @@ function processRows(ws: Workspace) {
   return [...ws.processes.map((p) => p.id), ADD_PROCESS_ROW];
 }
 
+function isShellProcess(run: ProcessRun) {
+  return run.commandId.startsWith("shell: ");
+}
+
+function tokenizeWords(text: string) {
+  return text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+}
+
+function wordPrefixScore(words: string[], token: string) {
+  let best: number | undefined;
+
+  for (const word of words) {
+    if (!word.startsWith(token)) continue;
+
+    let score = 20;
+    if (word === token) score += 14;
+    score += Math.max(0, 8 - (word.length - token.length));
+    best = Math.max(best ?? Number.NEGATIVE_INFINITY, score);
+  }
+
+  return best;
+}
+
+function filteredCommands() {
+  const q = addCommandQuery.trim();
+  if (!q) return COMMANDS;
+  const tokens = tokenizeWords(q);
+  if (tokens.length === 0) return COMMANDS;
+
+  return COMMANDS.map((cmd, index) => {
+    const titleWords = tokenizeWords(cmd.name);
+    const descWords = tokenizeWords(cmd.description);
+
+    let score = 0;
+    for (const token of tokens) {
+      const titleScore = wordPrefixScore(titleWords, token);
+      const descScore = wordPrefixScore(descWords, token);
+      const bestTokenScore = Math.max(titleScore ?? -1, descScore ?? -1);
+
+      if (bestTokenScore < 0) return undefined;
+      score += bestTokenScore;
+
+      // Prefer matches in title over description when both are possible.
+      if (titleScore !== undefined && (descScore === undefined || titleScore >= descScore)) {
+        score += 6;
+      }
+    }
+
+    return { cmd, index, score };
+  })
+    .filter((entry): entry is { cmd: (typeof COMMANDS)[number]; index: number; score: number } => !!entry)
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map((entry) => entry.cmd);
+}
+
 function appendOutput(run: ProcessRun, text: string) {
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trimEnd();
     if (trimmed) run.outputLines.push(trimmed);
-  }
-  if (run.outputLines.length > MAX_OUTPUT_LINES) {
-    run.outputLines.splice(0, run.outputLines.length - MAX_OUTPUT_LINES);
   }
 }
 
@@ -180,44 +310,60 @@ function processStatusBadge(run: ProcessRun) {
   if (run.status === "finished") return `${GREEN}done${RESET}`;
   if (run.status === "exited") return `${RED}exited${RESET}`;
   if (run.activeTextbox) return `${YELLOW}input${RESET}`;
+  if (isShellProcess(run)) return `${CYAN}run${RESET}`;
   return `${CYAN}${Math.round(run.progress * 100)}%${RESET}`;
 }
 
-function buildPreviewLines(run: ProcessRun, maxLines: number) {
+function buildPreviewLines(run: ProcessRun, maxLines: number, contentW: number) {
   const lines: string[] = [];
 
   if (run.activeTextbox) {
     const shown = run.activeTextbox.password
       ? "*".repeat(run.activeTextbox.value.length)
       : run.activeTextbox.value;
-    lines.push(truncate(run.activeTextbox.label, INNER - 2));
-    lines.push(truncate(`> ${shown}`, INNER - 2));
+    lines.push(truncate(run.activeTextbox.label, contentW));
+    lines.push(truncate(`> ${shown}`, contentW));
     lines.push(`${DIM}[enter submits]${RESET}`);
+  } else if (isShellProcess(run)) {
+    // Shell-command cards prioritize showing command output over progress text.
+    if (run.outputLines.length > 0) {
+      const tail = run.outputLines.slice(-maxLines);
+      for (const o of tail) {
+        lines.push(truncate(o, contentW));
+      }
+    } else if (run.status === "running") {
+      lines.push(`${DIM}running…${RESET}`);
+    } else if (run.status === "finished") {
+      lines.push(`${GREEN}finished (${run.exitCode ?? 0})${RESET}`);
+    } else {
+      lines.push(`${RED}exited${RESET}`);
+    }
   } else if (run.status === "running") {
+    const barWidth = Math.max(8, Math.min(40, contentW - 8));
     lines.push(
       truncate(
-        `${bar(run.progress)} ${Math.round(run.progress * 100)}%`,
-        INNER - 2
+        `${bar(run.progress, barWidth)} ${Math.round(run.progress * 100)}%`,
+        contentW
       )
     );
     if (run.progressLabel) {
-      lines.push(truncate(run.progressLabel, INNER - 2));
+      lines.push(truncate(run.progressLabel, contentW));
     } else if (run.title) {
-      lines.push(truncate(run.title, INNER - 2));
+      lines.push(truncate(run.title, contentW));
     }
   } else if (run.status === "finished") {
-    lines.push(truncate(run.title || "Finished", INNER - 2));
+    lines.push(truncate(run.title || "Finished", contentW));
     lines.push(`${GREEN}finished (${run.exitCode ?? 0})${RESET}`);
   } else {
-    lines.push(truncate(run.title || "Exited", INNER - 2));
+    lines.push(truncate(run.title || "Exited", contentW));
     lines.push(`${RED}exited${RESET}`);
   }
 
   const room = maxLines - lines.length;
-  if (room > 0) {
+  if (room > 0 && !isShellProcess(run)) {
     const tail = run.outputLines.slice(-room);
     for (const o of tail) {
-      lines.push(truncate(o, INNER - 2));
+      lines.push(truncate(o, contentW));
     }
   }
 
@@ -230,9 +376,7 @@ function renderProcessBox(
   opts: { historySelected: boolean; interacting: boolean }
 ) {
   const cmd = commandById(run.commandId);
-  const name = (cmd?.name ?? run.commandId).slice(0, 18);
   const maxLines = opts.interacting ? INTERACT_LINES : PREVIEW_LINES;
-  const preview = buildPreviewLines(run, maxLines);
 
   const accent = opts.interacting ? CYAN : opts.historySelected ? BOLD : DIM;
   const marker = opts.interacting
@@ -241,18 +385,46 @@ function renderProcessBox(
       ? `${REVERSE}>${RESET}`
       : " ";
 
-  const innerW = INNER - 4;
-  const rule = "─".repeat(Math.max(0, innerW - name.length - 6));
+  // total = "M " (2) + box
+  const boxW = Math.max(20, termWidth() - 2);
+  // inside box: "│ " (2) + content + " │" (2)
+  const contentW = boxW - 4;
 
-  row(
-    `${marker} ${accent}┌ ${name} ${processStatusBadge(run)} ${accent}${rule}┐${RESET}`
+  const badge = processStatusBadge(run);
+  const hints: string[] = [];
+  if (opts.historySelected && !opts.interacting) {
+    hints.push(`${DIM}[open:o]${RESET}`);
+    if (run.status === "running") hints.push(`${DIM}[cancel:x]${RESET}`);
+    if (run.status !== "running") hints.push(`${DIM}[edit:e]${RESET}`);
+  }
+  const topHints = hints.join(" ");
+  const rawName = cmd?.name ?? run.commandId;
+  const maxNameW = Math.max(
+    8,
+    boxW -
+      (2 + 1 + visibleLength(badge) + (topHints ? 1 + visibleLength(topHints) : 0) + 1 + 1)
+  );
+  const name = truncate(rawName, maxNameW);
+  // top: "┌ " (2) + name + " " + badge + [" " + hints] + " " + rule + "┐"
+  const headVis =
+    2 +
+    visibleLength(name) +
+    1 +
+    visibleLength(badge) +
+    (topHints ? 1 + visibleLength(topHints) : 0) +
+    1;
+  const ruleLen = Math.max(0, boxW - headVis - 1);
+
+  console.log(
+    `${marker} ${accent}┌ ${RESET}${name} ${badge}${topHints ? ` ${topHints}` : ""}${accent} ${"─".repeat(ruleLen)}┐${RESET}`
   );
 
+  const preview = buildPreviewLines(run, maxLines, contentW);
   for (const line of preview) {
-    row(`  ${accent}│${RESET} ${pad(line, innerW)} ${accent}│${RESET}`);
+    console.log(`  ${accent}│${RESET} ${pad(line, contentW)} ${accent}│${RESET}`);
   }
 
-  row(`  ${accent}└${"─".repeat(innerW)}┘${RESET}`);
+  console.log(`  ${accent}└${"─".repeat(boxW - 2)}┘${RESET}`);
 }
 
 function renderPicker() {
@@ -305,26 +477,228 @@ function renderRenameWorkspace() {
 
 function renderAddCommand() {
   const ws = activeWorkspace();
-  console.clear();
+  if (!ws) return;
 
-  boxTop(`Add process · ${ws?.name ?? "…"}`);
-  row(`${BOLD}${CYAN}COMMAND${RESET}         DESCRIPTION`);
-  row("");
+  // Draw the current workspace as backdrop, then overlay the add-process modal.
+  renderWorkspace();
 
-  for (let i = 0; i < COMMANDS.length; i++) {
-    const cmd = COMMANDS[i]!;
+  const modalW = Math.min(82, Math.max(24, termWidth() - 8));
+  const gapW = 2;
+  const markerW = 2;
+  const minDescColW = 8;
+  const preferredNameColW = Math.min(28, Math.max(14, Math.floor(modalW * 0.38)));
+  const maxNameColW = Math.max(8, modalW - markerW - gapW - minDescColW);
+  const nameColW = Math.min(preferredNameColW, maxNameColW);
+  const descColW = Math.max(minDescColW, modalW - markerW - nameColW - gapW);
+  const matches = filteredCommands();
+  if (matches.length === 0) addCommandIndex = 0;
+  else addCommandIndex = Math.max(0, Math.min(addCommandIndex, matches.length - 1));
+  const lines: string[] = [];
+
+  lines.push(modalTop(`Add process · ${ws.name}`, modalW));
+  const filterPrefix = "Filter: ";
+  const filterValueW = Math.max(1, modalW - filterPrefix.length - 1);
+  const filterValue = truncate(addCommandQuery, filterValueW);
+  lines.push(
+    modalRow(
+      `${filterPrefix}${filterValue}${REVERSE} ${RESET}`,
+      modalW
+    )
+  );
+  lines.push(
+    modalRow(
+      `${DIM}${matches.length} match${matches.length === 1 ? "" : "es"}${RESET}`,
+      modalW
+    )
+  );
+  lines.push(modalRow("", modalW));
+  lines.push(
+    modalRow(
+      `  ${BOLD}${CYAN}${pad("COMMAND", nameColW)}${RESET}${" ".repeat(gapW)}${pad(
+        truncate("DESCRIPTION", descColW),
+        descColW
+      )}`,
+      modalW
+    )
+  );
+  lines.push(modalRow("", modalW));
+
+  for (let i = 0; i < matches.length; i++) {
+    const cmd = matches[i]!;
     const selected = i === addCommandIndex;
     const marker = selected ? `${REVERSE}>${RESET} ` : "  ";
+    const rawName = truncate(cmd.name, nameColW);
     const name = selected
-      ? `${REVERSE}${cmd.name.padEnd(14)}${RESET}`
-      : `${DIM}${cmd.name.padEnd(14)}${RESET}`;
-    const desc = selected ? cmd.description : `${DIM}${cmd.description}${RESET}`;
+      ? `${REVERSE}${pad(rawName, nameColW)}${RESET}`
+      : `${DIM}${pad(rawName, nameColW)}${RESET}`;
+    const rawDesc = truncate(cmd.description, descColW);
+    const desc = selected ? rawDesc : `${DIM}${rawDesc}${RESET}`;
 
-    row(`${marker}${name}${desc}`);
+    lines.push(modalRow(`${marker}${name}${" ".repeat(gapW)}${desc}`, modalW));
   }
 
-  boxBottom();
-  footer("↑/↓ navigate  enter run  esc cancel");
+  if (matches.length === 0) {
+    lines.push(
+      modalRow(`${DIM}  no commands match this filter${RESET}`, modalW)
+    );
+  }
+
+  lines.push(modalRow("", modalW));
+  lines.push(
+    modalRow(
+      `${DIM}type to filter  ↑/↓ navigate  enter run  esc cancel${RESET}`,
+      modalW
+    )
+  );
+  lines.push(modalBottom(modalW));
+
+  drawOverlay(lines);
+}
+
+function renderRunCommand() {
+  const ws = activeWorkspace();
+  if (!ws) return;
+
+  // Draw workspace backdrop and overlay command modal.
+  renderWorkspace();
+
+  const modalW = Math.min(82, Math.max(24, termWidth() - 8));
+  const lines: string[] = [];
+  const inputPrefix = "> ";
+  const inputW = Math.max(1, modalW - inputPrefix.length);
+  const shownInput = truncate(runCommandBuffer, inputW);
+
+  lines.push(modalTop(`Run command · ${ws.name}`, modalW));
+  lines.push(
+    modalRow(
+      `${DIM}Examples: ls -la   bun run test   git status${RESET}`,
+      modalW
+    )
+  );
+  lines.push(modalRow("", modalW));
+  lines.push(modalRow("Command", modalW));
+  lines.push(modalRow(`${inputPrefix}${shownInput}${REVERSE} ${RESET}`, modalW));
+  lines.push(modalRow("", modalW));
+  lines.push(
+    modalRow(
+      `${DIM}enter run  esc cancel  backspace delete${RESET}`,
+      modalW
+    )
+  );
+  lines.push(modalBottom(modalW));
+
+  drawOverlay(lines);
+}
+
+function renderEditRunCommand() {
+  const ws = activeWorkspace();
+  if (!ws) return;
+
+  renderWorkspace();
+
+  const source = editRunSourceProcessId
+    ? ws.processes.find((p) => p.id === editRunSourceProcessId)
+    : undefined;
+  const modalW = Math.min(82, Math.max(24, termWidth() - 8));
+  const lines: string[] = [];
+  const inputPrefix = "> ";
+  const inputW = Math.max(1, modalW - inputPrefix.length);
+  const shownInput = truncate(runCommandBuffer, inputW);
+  const sourceName = source
+    ? truncate(commandById(source.commandId)?.name ?? source.commandId, modalW)
+    : "selected task";
+
+  lines.push(modalTop(`Edit and rerun · ${ws.name}`, modalW));
+  lines.push(
+    modalRow(`${DIM}Source: ${sourceName}${RESET}`, modalW)
+  );
+  lines.push(modalRow("", modalW));
+  lines.push(modalRow("Command", modalW));
+  lines.push(modalRow(`${inputPrefix}${shownInput}${REVERSE} ${RESET}`, modalW));
+  lines.push(modalRow("", modalW));
+  lines.push(
+    modalRow(
+      `${DIM}enter rerun  esc cancel  backspace delete${RESET}`,
+      modalW
+    )
+  );
+  lines.push(modalBottom(modalW));
+
+  drawOverlay(lines);
+}
+
+function renderTaskScreen() {
+  const ws = activeWorkspace();
+  if (!ws) return;
+
+  const run = taskScreenProcess(ws);
+  if (!run) {
+    mode = "workspace";
+    taskScreenProcessId = undefined;
+    renderWorkspace();
+    return;
+  }
+
+  console.clear();
+
+  const cols = termWidth();
+  const rows = process.stdout.rows ?? 24;
+  const name = commandById(run.commandId)?.name ?? run.commandId;
+
+  console.log(
+    `${BOLD}${truncate(name, Math.max(8, cols - 12))}${RESET} ${processStatusBadge(run)}`
+  );
+  console.log(`${DIM}${truncate(run.title || "", cols)}${RESET}`);
+
+  let headerLines = 2;
+  if (run.activeTextbox) {
+    const shown = run.activeTextbox.password
+      ? "*".repeat(run.activeTextbox.value.length)
+      : run.activeTextbox.value;
+    console.log(truncate(run.activeTextbox.label, cols));
+    console.log(truncate(`> ${shown}${REVERSE} ${RESET}`, cols));
+    headerLines += 2;
+  }
+
+  console.log();
+  headerLines += 1;
+
+  const footerLines = 2;
+  const outputHeight = Math.max(4, rows - headerLines - footerLines);
+  const total = run.outputLines.length;
+  const maxOffset = Math.max(0, total - outputHeight);
+  taskScreenScrollOffset = Math.min(taskScreenScrollOffset, maxOffset);
+
+  const start = Math.max(0, total - outputHeight - taskScreenScrollOffset);
+  const visible = run.outputLines.slice(start, start + outputHeight);
+
+  let printed = 0;
+  if (visible.length === 0) {
+    console.log(`${DIM}(no output yet)${RESET}`);
+    printed++;
+  } else {
+    for (const line of visible) {
+      console.log(truncate(line, cols));
+      printed++;
+    }
+  }
+
+  while (printed < outputHeight) {
+    console.log("");
+    printed++;
+  }
+
+  const end = Math.min(total, start + outputHeight);
+  const range = total === 0 ? "0/0" : `${start + 1}-${end}/${total}`;
+  const follow = taskScreenScrollOffset === 0 ? "tail" : `offset ${taskScreenScrollOffset}`;
+  const inputHint =
+    run.status === "running" && run.activeTextbox ? "  type to respond" : "";
+  const cancelHint = run.status === "running" ? "  x cancel" : "";
+
+  console.log();
+  console.log(
+    `${DIM}↑/↓ scroll  esc back${cancelHint}${inputHint}  ${range} (${follow})${RESET}`
+  );
 }
 
 function renderWorkspace() {
@@ -338,8 +712,8 @@ function renderWorkspace() {
       ? `${CYAN}interacting${RESET}`
       : `${DIM}history${RESET}`;
 
-  boxTop(`${ws.name}  ${focusHint}`);
-  row("");
+  console.log(`${BOLD}${ws.name}${RESET}  ${focusHint}`);
+  console.log();
 
   const rows = processRows(ws);
 
@@ -351,8 +725,8 @@ function renderWorkspace() {
       const label = selected
         ? `${REVERSE}+ add process${RESET}`
         : `${DIM}+ add process${RESET}`;
-      row(`${marker}${label}`);
-      row("");
+      console.log(`${marker}${label}`);
+      console.log();
       continue;
     }
 
@@ -363,20 +737,20 @@ function renderWorkspace() {
       workspaceFocus === "interact" && run.id === interactingProcessId;
 
     renderProcessBox(run, { historySelected, interacting });
-    row("");
+    console.log();
   }
 
   if (ws.processes.length === 0) {
-    row(`${DIM}  no processes — press n to add${RESET}`);
-    row("");
+    console.log(`${DIM}  no processes — press n to add${RESET}`);
+    console.log();
   }
-
-  boxBottom();
 
   if (workspaceFocus === "interact") {
     footer("esc → history list  ctrl+c exit");
   } else {
-    footer("↑/↓ navigate  enter interact  n add  r rename  esc workspaces  ctrl+c exit");
+    footer(
+      "↑/↓ navigate  enter interact  o open screen  x cancel (running)  e edit+r (finished)  n add  c command  r rename  esc workspaces  ctrl+c exit"
+    );
   }
 }
 
@@ -390,6 +764,15 @@ function render() {
       break;
     case "add-command":
       renderAddCommand();
+      break;
+    case "run-command":
+      renderRunCommand();
+      break;
+    case "edit-run-command":
+      renderEditRunCommand();
+      break;
+    case "task-screen":
+      renderTaskScreen();
       break;
     case "workspace":
       renderWorkspace();
@@ -415,11 +798,12 @@ function startProcess(run: ProcessRun, script: string) {
   run.child = child;
 
   const protocolOut = child.stdio[3];
-  run.protocolIn = child.stdio[4] ?? undefined;
+  const protocolIn = child.stdio[4];
 
-  if (!protocolOut || !run.protocolIn) {
+  if (!isReadableStream(protocolOut) || !isWritableStream(protocolIn)) {
     throw new Error("missing protocol pipes");
   }
+  run.protocolIn = protocolIn;
 
   child.stdout?.on("data", (chunk) => {
     appendOutput(run, chunk.toString());
@@ -536,6 +920,66 @@ function addProcess(ws: Workspace, commandId: string) {
   interactingProcessId = undefined;
 }
 
+function addShellProcess(ws: Workspace, commandLine: string) {
+  const run: ProcessRun = {
+    id: randomUUID(),
+    commandId: `shell: ${commandLine}`,
+    title: commandLine,
+    progress: 0,
+    progressLabel: "Running shell command",
+    status: "running",
+    outputLines: [],
+  };
+
+  ws.processes.push(run);
+
+  const child = spawn("sh", ["-lc", commandLine], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  run.child = child;
+  appendOutput(run, `$ ${commandLine}`);
+
+  child.stdout?.on("data", (chunk) => {
+    appendOutput(run, chunk.toString());
+    render();
+  });
+
+  child.stderr?.on("data", (chunk) => {
+    appendOutput(run, chunk.toString());
+    render();
+  });
+
+  child.on("error", (err) => {
+    run.status = "exited";
+    run.title = "Exited";
+    run.progressLabel = "";
+    appendOutput(run, `spawn error: ${err.message}`);
+    render();
+  });
+
+  child.on("exit", (code) => {
+    run.exitCode = code ?? undefined;
+    if ((code ?? 1) === 0) {
+      run.status = "finished";
+      run.title = `Done (${code ?? 0})`;
+      run.progress = 1;
+      run.progressLabel = "";
+      appendOutput(run, run.title);
+    } else {
+      run.status = "exited";
+      run.title = "Exited";
+      run.progressLabel = "";
+      appendOutput(run, `process exited (${code ?? "?"})`);
+    }
+    render();
+  });
+
+  const rows = processRows(ws);
+  selectedProcessIndex = rows.indexOf(run.id);
+  workspaceFocus = "history";
+  interactingProcessId = undefined;
+}
+
 function openWorkspace(ws: Workspace) {
   activeWorkspaceId = ws.id;
   mode = "workspace";
@@ -570,17 +1014,61 @@ function confirmRenameWorkspace() {
 
 function beginAddCommand() {
   mode = "add-command";
+  addCommandQuery = "";
   addCommandIndex = 0;
+  editRunSourceProcessId = undefined;
+  render();
+}
+
+function beginRunCommand() {
+  mode = "run-command";
+  runCommandBuffer = "";
+  editRunSourceProcessId = undefined;
+  render();
+}
+
+function beginEditRunCommand(ws: Workspace) {
+  const run = selectedHistoryProcess(ws);
+  if (!run || run.status === "running") return;
+
+  mode = "edit-run-command";
+  editRunSourceProcessId = run.id;
+  runCommandBuffer = commandLineForProcess(run);
   render();
 }
 
 function confirmAddCommand() {
   const ws = activeWorkspace();
-  const cmd = COMMANDS[addCommandIndex];
+  const cmd = filteredCommands()[addCommandIndex];
   if (!ws || !cmd) return;
 
   addProcess(ws, cmd.id);
   mode = "workspace";
+  addCommandQuery = "";
+  render();
+}
+
+function confirmRunCommand() {
+  const ws = activeWorkspace();
+  const commandLine = runCommandBuffer.trim();
+  if (!ws || !commandLine) return;
+
+  addShellProcess(ws, commandLine);
+  mode = "workspace";
+  runCommandBuffer = "";
+  editRunSourceProcessId = undefined;
+  render();
+}
+
+function confirmEditRunCommand() {
+  const ws = activeWorkspace();
+  const commandLine = runCommandBuffer.trim();
+  if (!ws || !commandLine) return;
+
+  addShellProcess(ws, commandLine);
+  mode = "workspace";
+  runCommandBuffer = "";
+  editRunSourceProcessId = undefined;
   render();
 }
 
@@ -598,7 +1086,56 @@ function cancelSubScreen() {
     renameBuffer = "";
   } else if (mode === "add-command") {
     mode = "workspace";
+    addCommandQuery = "";
+  } else if (mode === "run-command") {
+    mode = "workspace";
+    runCommandBuffer = "";
+    editRunSourceProcessId = undefined;
+  } else if (mode === "edit-run-command") {
+    mode = "workspace";
+    runCommandBuffer = "";
+    editRunSourceProcessId = undefined;
   }
+  render();
+}
+
+function openTaskScreen(ws: Workspace) {
+  const run = selectedHistoryProcess(ws);
+  if (!run) return;
+
+  taskScreenProcessId = run.id;
+  taskScreenScrollOffset = 0;
+  mode = "task-screen";
+  render();
+}
+
+function closeTaskScreen() {
+  mode = "workspace";
+  taskScreenProcessId = undefined;
+  taskScreenScrollOffset = 0;
+  render();
+}
+
+function cancelProcess(run: ProcessRun) {
+  if (run.status !== "running") return;
+
+  appendOutput(run, "cancelling process (SIGTERM)...");
+  run.activeTextbox = undefined;
+  run.progressLabel = "Cancelling...";
+
+  if (run.child && !run.child.killed) {
+    run.child.kill("SIGTERM");
+  } else {
+    run.status = "exited";
+    run.title = "Cancelled";
+    appendOutput(run, "process cancelled");
+  }
+}
+
+function cancelSelectedProcess(ws: Workspace) {
+  const run = selectedHistoryProcess(ws);
+  if (!run) return;
+  cancelProcess(run);
   render();
 }
 
@@ -608,7 +1145,7 @@ function enterInteractMode(ws: Workspace) {
   if (!rowId || rowId === ADD_PROCESS_ROW) return;
 
   const run = ws.processes.find((p) => p.id === rowId);
-  if (!run || run.status !== "running") return;
+  if (!run) return;
 
   workspaceFocus = "interact";
   interactingProcessId = run.id;
@@ -760,6 +1297,7 @@ function handleRenameWorkspaceKey(buf: Buffer) {
 
 function handleAddCommandKey(buf: Buffer) {
   const key = buf.toString("utf8");
+  const matches = filteredCommands();
 
   if (buf[0] === 3) {
     exitShell(130);
@@ -772,19 +1310,171 @@ function handleAddCommandKey(buf: Buffer) {
   }
 
   if (key === "\x1b[A" || key === "k") {
-    addCommandIndex = (addCommandIndex - 1 + COMMANDS.length) % COMMANDS.length;
+    if (matches.length > 0) {
+      addCommandIndex = (addCommandIndex - 1 + matches.length) % matches.length;
+    }
     render();
     return;
   }
 
   if (key === "\x1b[B" || key === "j") {
-    addCommandIndex = (addCommandIndex + 1) % COMMANDS.length;
+    if (matches.length > 0) {
+      addCommandIndex = (addCommandIndex + 1) % matches.length;
+    }
     render();
     return;
   }
 
   if (buf[0] === 13 || buf[0] === 10) {
     confirmAddCommand();
+    return;
+  }
+
+  if (buf[0] === 127) {
+    addCommandQuery = addCommandQuery.slice(0, -1);
+    addCommandIndex = 0;
+    render();
+    return;
+  }
+
+  if (/^[\x20-\x7e]+$/.test(key)) {
+    addCommandQuery += key;
+    addCommandIndex = 0;
+    render();
+  }
+}
+
+function handleRunCommandKey(buf: Buffer) {
+  if (buf[0] === 3) {
+    exitShell(130);
+    return;
+  }
+
+  if (buf[0] === 27 && buf.length === 1) {
+    cancelSubScreen();
+    return;
+  }
+
+  if (buf[0] === 13 || buf[0] === 10) {
+    confirmRunCommand();
+    return;
+  }
+
+  if (buf[0] === 127) {
+    runCommandBuffer = runCommandBuffer.slice(0, -1);
+    render();
+    return;
+  }
+
+  const key = buf.toString("utf8");
+  if (/^[\x20-\x7e]+$/.test(key)) {
+    runCommandBuffer += key;
+    render();
+  }
+}
+
+function handleEditRunCommandKey(buf: Buffer) {
+  if (buf[0] === 3) {
+    exitShell(130);
+    return;
+  }
+
+  if (buf[0] === 27 && buf.length === 1) {
+    cancelSubScreen();
+    return;
+  }
+
+  if (buf[0] === 13 || buf[0] === 10) {
+    confirmEditRunCommand();
+    return;
+  }
+
+  if (buf[0] === 127) {
+    runCommandBuffer = runCommandBuffer.slice(0, -1);
+    render();
+    return;
+  }
+
+  const key = buf.toString("utf8");
+  if (/^[\x20-\x7e]+$/.test(key)) {
+    runCommandBuffer += key;
+    render();
+  }
+}
+
+function handleTaskScreenKey(buf: Buffer) {
+  const ws = activeWorkspace();
+  if (!ws) return;
+  const run = taskScreenProcess(ws);
+  if (!run) {
+    closeTaskScreen();
+    return;
+  }
+
+  if (buf[0] === 3) {
+    exitShell(130);
+    return;
+  }
+
+  if (buf[0] === 27 && buf.length === 1) {
+    closeTaskScreen();
+    return;
+  }
+
+  const key = buf.toString("utf8");
+  const viewportRows = process.stdout.rows ?? 24;
+  const page = Math.max(4, viewportRows - 8);
+  const maxOffset = Math.max(0, run.outputLines.length - page);
+
+  if (key === "x") {
+    cancelProcess(run);
+    render();
+    return;
+  }
+
+  if (key === "\x1b[A" || key === "k") {
+    taskScreenScrollOffset = Math.min(maxOffset, taskScreenScrollOffset + 1);
+    render();
+    return;
+  }
+
+  if (key === "\x1b[B" || key === "j") {
+    taskScreenScrollOffset = Math.max(0, taskScreenScrollOffset - 1);
+    render();
+    return;
+  }
+
+  // PageUp / PageDown
+  if (key === "\x1b[5~") {
+    taskScreenScrollOffset = Math.min(
+      maxOffset,
+      taskScreenScrollOffset + Math.max(4, page - 2)
+    );
+    render();
+    return;
+  }
+  if (key === "\x1b[6~") {
+    taskScreenScrollOffset = Math.max(
+      0,
+      taskScreenScrollOffset - Math.max(4, page - 2)
+    );
+    render();
+    return;
+  }
+
+  if (key === "g") {
+    taskScreenScrollOffset = maxOffset;
+    render();
+    return;
+  }
+  if (key === "G") {
+    taskScreenScrollOffset = 0;
+    render();
+    return;
+  }
+
+  if (run.status === "running") {
+    forwardInputToProcess(run, buf);
   }
 }
 
@@ -826,6 +1516,26 @@ function handleWorkspaceKey(buf: Buffer) {
     return;
   }
 
+  if (key === "c") {
+    beginRunCommand();
+    return;
+  }
+
+  if (key === "o") {
+    openTaskScreen(ws);
+    return;
+  }
+
+  if (key === "e") {
+    beginEditRunCommand(ws);
+    return;
+  }
+
+  if (key === "x") {
+    cancelSelectedProcess(ws);
+    return;
+  }
+
   if (key === "\x1b[A" || key === "k") {
     moveProcessSelection(-1);
     return;
@@ -851,8 +1561,10 @@ function startInput() {
   process.stdin.resume();
 
   process.on("SIGINT", () => exitShell(130));
+  process.stdout.on("resize", () => render());
 
-  process.stdin.on("data", (buf) => {
+  process.stdin.on("data", (chunk) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     switch (mode) {
       case "picker":
         handlePickerKey(buf);
@@ -862,6 +1574,15 @@ function startInput() {
         break;
       case "add-command":
         handleAddCommandKey(buf);
+        break;
+      case "run-command":
+        handleRunCommandKey(buf);
+        break;
+      case "edit-run-command":
+        handleEditRunCommandKey(buf);
+        break;
+      case "task-screen":
+        handleTaskScreenKey(buf);
         break;
       case "workspace":
         handleWorkspaceKey(buf);

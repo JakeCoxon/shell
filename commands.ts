@@ -25,6 +25,12 @@ export const COMMANDS: CommandTemplate[] = [
     description: "Compile and typecheck",
     script: "demo-command.ts",
   },
+  {
+    id: "simulate-long-run",
+    name: "simulate-long-run",
+    description: "Long running simulation with periodic logs",
+    script: "long-running-command.ts",
+  },
 ];
 
 export function commandById(id: string) {
